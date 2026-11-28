@@ -10,6 +10,8 @@ import html
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError as _SQLAlchemyError
+from contextlib import contextmanager
 import streamlit.components.v1 as components
 
 # --- LOGO DE LA SIMULATION (chandeliers rouges, choix de Mathieu, 31 oct. 2026) ---
@@ -56,16 +58,26 @@ if MODE_MAINTENANCE:
 LISTE_GROUPES = [f"Groupe {i}" for i in range(501, 511)] + ["Enseignants"]
 
 # --- CONNEXION BASE DE DONNÉES CLOUD (SUPABASE) ---
-# Plafond serveur : Supavisor en mode session limitait ce projet à 15
-# connexions (FATAL EMAXCONNSESSION au-delà, vu dans les journaux du
-# 23 nov. 2026) ; plafond relevé par Mathieu dans Supabase le 23 nov. 2026
-# au soir. Le bassin par défaut de Streamlit (15) frôlait l'ancien plafond
-# et saturait quand une classe se connectait en même temps (TimeoutError,
-# « Running sql.query » sans fin) ; un bassin de 50 dépassait le plafond
-# et les nouvelles connexions étaient refusées. On reste sous le nouveau
-# plafond : 18 + 6 = 24.
-# pool_pre_ping écarte les connexions mortes avant usage ; pool_recycle les
-# renouvelle avant leur expiration côté pooler.
+# Mode transaction Supavisor (port 6543 dans les secrets, chantier du
+# 27 nov. 2026) : une connexion serveur n'est tenue que le temps d'une
+# transaction, et le plafond de clients du pooler passe de 30 (mode
+# session, saturé aux pointes de classe : EMAXCONNSESSION les 25 et
+# 26 nov. 2026) à 200 sur ce plan. Le bassin local reste à 18 + 6 = 24
+# pour commencer : en mode transaction, chaque requête rend sa
+# connexion dès la fin de sa transaction, donc le même bassin sert
+# beaucoup plus d'élèves simultanés. À réévaluer après la mesure de
+# pointe simulée (voir PLAN.md), pas avant.
+# pool_pre_ping écarte les connexions mortes avant usage ; pool_recycle
+# les renouvelle avant leur expiration côté pooler.
+# PREPARED STATEMENTS : le mode transaction ne les supporte pas.
+# - Si le pilote déployé est psycopg (v3) : il prépare côté serveur
+#   après 5 exécutions d'une même requête (prepare_threshold=5 par
+#   défaut), ce qui planterait en mode transaction. On désactive avec
+#   connect_args={"prepare_threshold": None} ci-dessous.
+# - Si le pilote déployé est psycopg2 : il ne prépare jamais côté
+#   serveur ; RETIRER le connect_args (psycopg2 refuse les paramètres
+#   inconnus). À confirmer dans l'environnement déployé avant la
+#   poussée (voir PLAN.md, « À valider en ligne »).
 conn = st.connection(
     "postgres",
     type="sql",
@@ -74,7 +86,47 @@ conn = st.connection(
     pool_timeout=30,
     pool_recycle=280,
     pool_pre_ping=True,
+    connect_args={"prepare_threshold": None},
 )
+
+# --- FILET D'ERREURS SQL (lot fiabilité, 28 nov. 2026) ---
+# Aux pointes de classe, une exception SQL non attrapée (bassin plein,
+# plafond du pooler atteint) remontait jusqu'à Streamlit, qui
+# affichait son texte technique à l'élève. filet_sql() attrape les
+# erreurs SQLAlchemy/psycopg aux endroits exposés et affiche à la
+# place un message simple, puis arrête proprement le rerun :
+# l'élève réessaie quelques secondes plus tard et ses données n'ont
+# pas bougé. Aucune logique métier n'est touchée : sans erreur, le
+# code enrobé s'exécute exactement comme avant.
+_types_filet = [_SQLAlchemyError]
+try:
+    from psycopg import Error as _ErreurPsycopg
+    _types_filet.append(_ErreurPsycopg)
+except Exception:
+    pass
+try:
+    # conn.query (pandas read_sql) enrobe les erreurs d'exécution dans
+    # sa propre DatabaseError : c'est sous cette forme que remonte,
+    # en mode transaction, le PendingRollbackError observé aux tests
+    # profonds du 28 nov. 2026 (voir tests-profonds/RESULTATS.md).
+    from pandas.errors import DatabaseError as _ErreurPandasSQL
+    _types_filet.append(_ErreurPandasSQL)
+except Exception:
+    pass
+_ERREURS_SQL_FILET = tuple(_types_filet)
+
+MESSAGE_SITE_OCCUPE = ("Le site est très occupé en ce moment. "
+                       "Attends quelques secondes, puis réessaie. "
+                       "Tes positions et ton argent sont en sécurité.")
+
+
+@contextmanager
+def filet_sql():
+    try:
+        yield
+    except _ERREURS_SQL_FILET:
+        st.error(MESSAGE_SITE_OCCUPE)
+        st.stop()
 
 @st.cache_resource
 def init_db():
@@ -370,7 +422,8 @@ def init_db():
         except Exception:
             session.rollback()
 
-init_db()
+with filet_sql():
+    init_db()
 
 # --- TRACEUR DE SECURITE (faux comptes) : journal des inscriptions et connexions ---
 def _entetes_connexion():
@@ -1863,7 +1916,7 @@ def _regler_ordre_vente(username, ordre, maintenant, auj, minutes, exempte):
         session.commit()
 
 
-def executer_ordres_en_attente(username):
+def executer_ordres_en_attente(username, nb_precalcule=None):
     """Exécute les ordres en attente arrivés à échéance, au prix
     d'ouverture officiel de leur séance. Appelée à la connexion, comme
     les frais de gestion : le prix d'ouverture ne change plus une fois
@@ -1883,15 +1936,22 @@ def executer_ordres_en_attente(username):
     # chaque clic pour rien ; le balayage complet ne trouvait rien
     # d'autre à faire dans ce cas. Si le comptage échoue, on laisse
     # le balayage complet décider, exactement comme avant.
-    try:
-        _n_att = conn.query(
-            "SELECT COUNT(*) AS n FROM ordres_en_attente "
-            "WHERE username=:u AND statut='en_attente'",
-            params={"u": username}, ttl=0)
-        if _n_att.empty or int(_n_att.iloc[0]['n']) == 0:
+    if nb_precalcule is not None:
+        # Comptage fusionné du flux principal (lot fiabilité,
+        # 28 nov. 2026) : le même compte, fait une seule fois pour
+        # les deux exécuteurs. Zéro = rien à régler, comme avant.
+        if int(nb_precalcule) == 0:
             return
-    except Exception:
-        pass
+    else:
+        try:
+            _n_att = conn.query(
+                "SELECT COUNT(*) AS n FROM ordres_en_attente "
+                "WHERE username=:u AND statut='en_attente'",
+                params={"u": username}, ttl=0)
+            if _n_att.empty or int(_n_att.iloc[0]['n']) == 0:
+                return
+        except Exception:
+            pass
     try:
         with conn.session as verrou:
             _verrou_transaction(verrou, username)
@@ -2467,7 +2527,7 @@ def _regler_conditionnel_vente(username, ordre, prix_marche, maintenant, exempte
         session.commit()
 
 
-def executer_ordres_conditionnels(username):
+def executer_ordres_conditionnels(username, nb_precalcule=None):
     """Déclenche les ordres conditionnels dont le prix déclencheur
     est atteint. Appelée à la connexion, juste après les ordres en
     attente : en séance seulement, car le déclenchement se constate
@@ -2485,15 +2545,21 @@ def executer_ordres_conditionnels(username):
         # conditionnel actif, le balayage n'a rien à déclencher ; on
         # évite la session et le verrou à chaque clic. Si le comptage
         # échoue, le balayage complet décide, comme avant.
-        try:
-            _n_cond = conn.query(
-                "SELECT COUNT(*) AS n FROM ordres_conditionnels "
-                "WHERE username=:u AND statut='actif'",
-                params={"u": username}, ttl=0)
-            if _n_cond.empty or int(_n_cond.iloc[0]['n']) == 0:
+        if nb_precalcule is not None:
+            # Comptage fusionné du flux principal (voir plus haut) :
+            # même compte, mêmes décisions.
+            if int(nb_precalcule) == 0:
                 return
-        except Exception:
-            pass
+        else:
+            try:
+                _n_cond = conn.query(
+                    "SELECT COUNT(*) AS n FROM ordres_conditionnels "
+                    "WHERE username=:u AND statut='actif'",
+                    params={"u": username}, ttl=0)
+                if _n_cond.empty or int(_n_cond.iloc[0]['n']) == 0:
+                    return
+            except Exception:
+                pass
         with conn.session as verrou:
             _verrou_transaction(verrou, username)
             _executer_conditionnels_sous_verrou(username, maintenant)
@@ -3172,8 +3238,9 @@ def afficher_missions(user):
     la vague 2 du 6 nov. 2026, elle ne paraît que dans l'onglet Marché
     & Analyse, plus dans le bloc global du haut de page. Lectures
     propres à la fonction, mêmes règles qu'avant."""
-    pos_df = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u",
-                        params={"u": user}, ttl=0)
+    with filet_sql():
+        pos_df = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u",
+                            params={"u": user}, ttl=0)
     mois_court = datetime.now(ZoneInfo("America/Toronto")).strftime("%Y-%m")
     nb_titres = int(pos_df['ticker'].nunique()) if not pos_df.empty else 0
     ach_mois_q = conn.query(
@@ -6022,11 +6089,18 @@ def initiales_de(nom):
 
 # --- CACHE DES CALCULS DU CLASSEMENT (TTL = 30s) ---
 @st.cache_data(ttl=120, show_spinner=False)
-def obtenir_donnees_classement(grp_filter):
-    if grp_filter == "Tous les groupes":
-        users_df = conn.query("SELECT username, cash, groupe FROM users", ttl=0)
-    else:
-        users_df = conn.query("SELECT username, cash, groupe FROM users WHERE groupe=:g", params={"g": grp_filter}, ttl=0)
+def _classement_brut():
+    """Données brutes du classement pour TOUS les élèves (lot
+    fiabilité, 28 nov. 2026) : les lectures et la valorisation de
+    chaque compte, faites une seule fois et partagées par les deux
+    vues de l'onglet Classement (la course des groupes, sur tous les
+    élèves, et le tableau du groupe choisi). Avant, chaque vue
+    relançait le calcul complet avec sa propre clé de cache. Les
+    valeurs restent numériques ici ; le tri, le rang et le
+    formatage se font dans obtenir_donnees_classement, sur le
+    sous-ensemble demandé, exactement comme avant : le rang d'un
+    élève dans son groupe reste calculé dans le groupe."""
+    users_df = conn.query("SELECT username, cash, groupe FROM users", ttl=0)
 
     if users_df.empty:
         return pd.DataFrame()
@@ -6111,13 +6185,25 @@ def obtenir_donnees_classement(grp_filter):
                    "Statut": "SUSPENDU" if u_name in susp_classement else ""})
 
     if lb:
-        df_lb = pd.DataFrame(lb).sort_values(by="Portefeuille", ascending=False).reset_index(drop=True)
-        df_lb.index += 1
-        df_lb['Rang'] = df_lb.index
-        df_lb["Portefeuille"] = df_lb["Portefeuille"].map("${:,.2f}".format)
-        df_lb["Performance"] = df_lb["Performance"].map("{:+.2f}%".format)
-        return df_lb[['Rang', 'Élève', 'Groupe', 'Portefeuille', 'Performance', 'Statut', 'GainJour', 'GainJourPct']]
+        return pd.DataFrame(lb)
     return pd.DataFrame()
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def obtenir_donnees_classement(grp_filter):
+    brut = _classement_brut()
+    if brut.empty:
+        return pd.DataFrame()
+    if grp_filter != "Tous les groupes":
+        brut = brut[brut['Groupe'] == grp_filter]
+        if brut.empty:
+            return pd.DataFrame()
+    df_lb = brut.sort_values(by="Portefeuille", ascending=False).reset_index(drop=True)
+    df_lb.index += 1
+    df_lb['Rang'] = df_lb.index
+    df_lb["Portefeuille"] = df_lb["Portefeuille"].map("${:,.2f}".format)
+    df_lb["Performance"] = df_lb["Performance"].map("{:+.2f}%".format)
+    return df_lb[['Rang', 'Élève', 'Groupe', 'Portefeuille', 'Performance', 'Statut', 'GainJour', 'GainJourPct']]
 
 @st.cache_data(ttl=120, show_spinner=False)
 def obtenir_ventes_du_jour():
@@ -6176,7 +6262,8 @@ if 'user' not in st.session_state:
 if st.session_state['user'] is None:
     session_token = st.query_params.get("session", None)
     if session_token:
-        res_token = conn.query("SELECT username FROM sessions WHERE token=:t", params={"t": session_token}, ttl=0)
+        with filet_sql():
+            res_token = conn.query("SELECT username FROM sessions WHERE token=:t", params={"t": session_token}, ttl=0)
         if not res_token.empty:
             st.session_state['user'] = res_token.iloc[0]['username']
 
@@ -6272,10 +6359,30 @@ else:
             afficher_page_rideau()
         st.stop()
     appliquer_frais_gestion(user)
-    executer_ordres_en_attente(user)
-    executer_ordres_conditionnels(user)
+    # Comptage fusionné (lot fiabilité, 28 nov. 2026) : une seule
+    # requête pour les deux pré-vérifications des exécuteurs
+    # paresseux, au lieu de deux. Si le comptage échoue, on passe
+    # None et chaque exécuteur refait son propre comptage,
+    # exactement comme avant : le filet anti-double-exécution et
+    # ses décisions ne changent pas.
+    _n_att_pre = _n_cond_pre = None
+    try:
+        _comptes_ordres = conn.query(
+            "SELECT (SELECT COUNT(*) FROM ordres_en_attente "
+            "WHERE username=:u AND statut='en_attente') AS n_att, "
+            "(SELECT COUNT(*) FROM ordres_conditionnels "
+            "WHERE username=:u AND statut='actif') AS n_cond",
+            params={"u": user}, ttl=0)
+        if not _comptes_ordres.empty:
+            _n_att_pre = int(_comptes_ordres.iloc[0]['n_att'])
+            _n_cond_pre = int(_comptes_ordres.iloc[0]['n_cond'])
+    except Exception:
+        _n_att_pre = _n_cond_pre = None
+    executer_ordres_en_attente(user, _n_att_pre)
+    executer_ordres_conditionnels(user, _n_cond_pre)
     appliquer_dividendes(user)
-    res_u = conn.query("SELECT cash, groupe FROM users WHERE username=:u", params={"u": user}, ttl=0)
+    with filet_sql():
+        res_u = conn.query("SELECT cash, groupe FROM users WHERE username=:u", params={"u": user}, ttl=0)
 
     if res_u.empty:
         st.session_state['user'] = None
@@ -6313,7 +6420,8 @@ else:
           <div style="color:#EDEDED;font-size:15px;margin-top:8px;line-height:1.5;">Ton enseignant a suspendu ton compte temporairement. Tu peux regarder ton portefeuille, mais tu ne peux rien acheter, rien vendre et rien modifier. Si tu as des questions, parles-en à ton enseignant.</div>
         </div>
         """, unsafe_allow_html=True)
-        pos_s = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
+        with filet_sql():
+            pos_s = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
         valeur_actions_s = 0.0
         lignes_s = []
         if not pos_s.empty:
@@ -6492,7 +6600,8 @@ else:
 
     @fragment_auto
     def afficher_metrics_live():
-        pos_df = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
+        with filet_sql():
+            pos_df = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
         valeur_actions = 0.0
 
         if not pos_df.empty:
@@ -7232,7 +7341,8 @@ else:
                 def _choisir_favori(tk):
                     st.session_state["recherche_ticker"] = tk
 
-                fav_check = conn.query("SELECT 1 FROM favoris WHERE username=:u AND ticker=:t", params={"u": user, "t": selected_ticker.upper()}, ttl=0)
+                with filet_sql():
+                    fav_check = conn.query("SELECT 1 FROM favoris WHERE username=:u AND ticker=:t", params={"u": user, "t": selected_ticker.upper()}, ttl=0)
                 if not fav_check.empty:
                     st.button("★ Dans mes favoris (retirer)", use_container_width=True, key=f"favrm_{selected_ticker}",
                               type="primary", on_click=_retirer_favori, args=(selected_ticker.upper(),))
@@ -7244,7 +7354,8 @@ else:
                         st.rerun()
 
                 # Liste des favoris sous le bouton jaune
-                fav_q = conn.query("SELECT ticker FROM favoris WHERE username=:u ORDER BY ticker", params={"u": user}, ttl=0)
+                with filet_sql():
+                    fav_q = conn.query("SELECT ticker FROM favoris WHERE username=:u ORDER BY ticker", params={"u": user}, ttl=0)
                 if not fav_q.empty:
                     st.markdown("<div style='color:#9CA3AF;font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;margin:12px 0 7px;'><span style='color:#FFD700;'>★</span> Mes favoris</div>", unsafe_allow_html=True)
                     fav_tickers = fav_q['ticker'].tolist()
@@ -7357,7 +7468,8 @@ else:
 
         @st.fragment
         def afficher_positions_live():
-            pos_df_live = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
+            with filet_sql():
+                pos_df_live = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
             val_actions_live = 0.0
 
             if not pos_df_live.empty:
@@ -7428,7 +7540,8 @@ else:
                     </button>
                 """, height=45)
 
-            p_all = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
+            with filet_sql():
+                p_all = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
             if not p_all.empty:
                 html_rows = ""
 
@@ -7722,7 +7835,8 @@ else:
         # COURSE DES GROUPES (etape 2, affichage seulement) : la
         # moyenne des performances de chaque groupe, sur le classement
         # complet, quel que soit le filtre choisi plus bas.
-        _df_tous = obtenir_donnees_classement("Tous les groupes")
+        with filet_sql():
+            _df_tous = obtenir_donnees_classement("Tous les groupes")
         _course = course_des_groupes(_df_tous)
         if _course:
             _mon_groupe = None
@@ -7760,10 +7874,12 @@ else:
         with col_r3:
             st.markdown("<br>", unsafe_allow_html=True)
             if st.button("Actualiser", use_container_width=True):
+                _classement_brut.clear()
                 obtenir_donnees_classement.clear()
                 st.rerun()
 
-        df_classement = obtenir_donnees_classement(grp_filter)
+        with filet_sql():
+            df_classement = obtenir_donnees_classement(grp_filter)
         if not df_classement.empty:
             top3 = df_classement.head(3)
             classes_podium = ["podium-or", "podium-argent", "podium-bronze"]
