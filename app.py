@@ -1149,15 +1149,37 @@ def autre_etf_detenu(username, ticker_symbol):
 def coupe_circuit_actif(ticker_symbol):
     """(bloqué, variation %) : vrai si le titre a bougé de plus de 30 %
     aujourd'hui contre la clôture de la veille. (False, None) si la
-    variation ne peut pas être mesurée."""
+    variation ne peut pas être mesurée ; ce cas est alors journalisé
+    dans erreurs_mecanismes, pour que l'audit de nuit le voie au lieu
+    qu'il soit avalé en silence.
+
+    Référence : _cloture_officielle_figee (barres quotidiennes,
+    dernière séance complétée), et non le previousClose de fast_info
+    qu'utilisait cloture_veille. Le 4 déc. 2026, ce previousClose
+    valait environ 0,36 $ pour POLA alors que la vraie clôture de la
+    veille était 0,20 $ : le coupe-circuit calculait environ +5 %
+    pendant que le titre était en réalité à environ +90 %, et un
+    achat de 4 500 parts est passé. Même défaut vu sur EVRL
+    (previousClose 0,9566 contre clôture réelle 0,4592). Les barres
+    quotidiennes, elles, donnaient la bonne clôture dans les deux
+    cas."""
     try:
-        cv = cloture_veille(ticker_symbol)
+        cv = _cloture_officielle_figee(ticker_symbol)
         pa = obtenir_prix_actuel(ticker_symbol)
         if not cv or not pa or float(cv) <= 0:
+            _journaliser_erreur_mecanisme(
+                "coupe_circuit",
+                f"{ticker_symbol} : variation non mesurée "
+                f"(clôture de référence={cv}, prix actuel={pa}) ; "
+                f"achat non bloqué, à vérifier.")
             return False, None
         var = (float(pa) - float(cv)) / float(cv) * 100.0
         return abs(var) > COUPE_CIRCUIT_PCT, var
-    except Exception:
+    except Exception as e:
+        _journaliser_erreur_mecanisme(
+            "coupe_circuit",
+            f"{ticker_symbol} : exception pendant la mesure ({e}) ; "
+            f"achat non bloqué, à vérifier.")
         return False, None
 
 
