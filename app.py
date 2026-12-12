@@ -7504,7 +7504,14 @@ else:
                     px_f = px_a if px_a is not None else float(r['avg_price'] or 0.0)
                     val_actions_live += px_f * r['shares']
 
-            val_totale_live = cash_actuel + val_actions_live
+            # Affichage seulement : les réservations (argent et actions
+            # réservés par les ordres en attente et les ordres
+            # conditionnels actifs) appartiennent toujours à l'élève,
+            # donc elles comptent dans le total montré ici, comme dans
+            # les métriques du haut de page. Les bases de calcul des
+            # règles (plafonds, frais de gestion) ne changent pas.
+            valeur_reservee_live = valeur_reservations(user)
+            val_totale_live = cash_actuel + val_actions_live + valeur_reservee_live
             prof_total_live = val_totale_live - 10000.00
             rend_pct_live = (prof_total_live / 10000.00) * 100
 
@@ -7564,6 +7571,49 @@ else:
 
             with filet_sql():
                 p_all = conn.query("SELECT ticker, shares, avg_price FROM portfolio WHERE username=:u", params={"u": user}, ttl=0)
+
+            # --- ACTIONS RÉSERVÉES PAR UN STOP (affichage seulement) ---
+            # Les parts réservées par un ordre conditionnel de VENTE
+            # sortent du portefeuille dès la création de l'ordre : sans
+            # ce bloc, elles disparaissaient de l'écran alors qu'elles
+            # appartiennent toujours à l'élève. On les montre donc ici,
+            # dans le même style que les positions, avec un badge qui
+            # dit le prix du stop. Une seule requête par affichage ;
+            # les prix passent par le cache partagé, comme ailleurs.
+            html_rows_res = ""
+            try:
+                cond_ventes = conn.query(
+                    "SELECT ticker, seuil, parts, avg_reserve FROM ordres_conditionnels "
+                    "WHERE username=:u AND statut='actif' AND sens='VENTE' ORDER BY id DESC",
+                    params={"u": user}, ttl=0)
+            except Exception:
+                cond_ventes = pd.DataFrame()
+            if not cond_ventes.empty:
+                prix_dict_res = obtenir_prix_groupes([str(t).strip().upper() for t in cond_ventes['ticker'].unique().tolist()])
+                for _, rc in cond_ventes.iterrows():
+                    tk_r = str(rc['ticker']).strip().upper()
+                    parts_r = int(rc['parts'] or 0)
+                    if parts_r <= 0:
+                        continue
+                    pm_r = float(rc['avg_reserve'] or 0.0)
+                    seuil_r = float(rc['seuil'] or 0.0)
+                    _info_r = prix_dict_res.get(tk_r)
+                    pa_r_live = _info_r["cad"] if _info_r else None
+                    pa_r = pa_r_live if pa_r_live is not None else pm_r
+                    val_r = parts_r * pa_r
+                    pnl_r = (pa_r - pm_r) * parts_r
+                    pnl_pct_r = ((pa_r - pm_r) / pm_r * 100) if pm_r > 0 else 0
+                    dv_r = _info_r["devise"] if _info_r else devise_naturelle(tk_r)
+                    pa_r_aff = _info_r["natif"] if (_info_r and _info_r["natif"] is not None) else vers_natif(pa_r, dv_r)
+                    pm_r_aff = vers_natif(pm_r, dv_r)
+                    pnl_color_r = "#10B981" if pnl_r >= 0 else "#EF4444"
+                    html_rows_res += (f"<div class='pos-carte' style='border-top-color:#F59E0B;'>"
+                                      f"<div style='display:flex;justify-content:space-between;align-items:baseline;'>"
+                                      f"<span class='pos-sym'>{tk_r}</span><span class='pos-val'>${val_r:,.2f}</span></div>"
+                                      f"<div class='pos-detail'><b>{parts_r}</b> actions · prix moyen <b>{fmt_prix(pm_r_aff, dv_r)}</b> · actuel <b>{fmt_prix(pa_r_aff, dv_r)}</b></div>"
+                                      f"<div class='pos-gain' style='color:{pnl_color_r};'>${pnl_r:+,.2f} ({pnl_pct_r:+.2f} %)</div>"
+                                      f"<div style='margin-top:8px;'><span style='display:inline-block;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.55);color:#FBBF24;border-radius:999px;padding:3px 10px;font-size:0.8rem;font-weight:700;'>Réservé, stop à ${seuil_r:,.2f}</span></div></div>")
+
             if not p_all.empty:
                 html_rows = ""
 
@@ -7599,7 +7649,7 @@ else:
                                   f"<div class='pos-detail'><b>{sh}</b> actions · prix moyen <b>{fmt_pm}</b> · actuel <b>{fmt_pa}</b></div>"
                                   f"<div class='pos-gain' style='color:{pnl_color};'>${pnl:+,.2f} ({pnl_pct:+.2f} %)</div></div>")
 
-                st.markdown(f"<div style='display:flex;flex-wrap:wrap;gap:12px;'>{html_rows}</div>", unsafe_allow_html=True)
+                st.markdown(f"<div style='display:flex;flex-wrap:wrap;gap:12px;'>{html_rows}{html_rows_res}</div>", unsafe_allow_html=True)
                 st.caption("Prix moyen et prix actuel : devise naturelle du titre (prix moyen converti au taux du jour). Valeur, gain/perte et rendement : dollars canadiens.")
 
                 # --- CAMEMBERT : RÉPARTITION DU PORTEFEUILLE ---
@@ -7780,7 +7830,13 @@ else:
                                             st.rerun()
                                     else:
                                         afficher_refus("Vous ne possédez plus ces actions.")
-            else: st.info("Vous n'avez aucune position ouverte actuellement.")
+            elif html_rows_res:
+                # Aucune position au portefeuille, mais des actions
+                # réservées par un stop : on les montre quand même,
+                # sinon l'élève croit n'avoir plus rien.
+                st.markdown(f"<div style='display:flex;flex-wrap:wrap;gap:12px;'>{html_rows_res}</div>", unsafe_allow_html=True)
+            else:
+                st.info("Vous n'avez aucune position ouverte actuellement.")
 
         afficher_positions_live()
 
