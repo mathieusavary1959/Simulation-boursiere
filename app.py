@@ -7656,8 +7656,33 @@ else:
                 cash_q = conn.query("SELECT cash FROM users WHERE username=:u", params={"u": user}, ttl=0)
                 cash_val = float(cash_q.iloc[0]['cash']) if not cash_q.empty else 0.0
 
-                rep_labels = list(pie_labels) + (["Liquidités"] if cash_val > 0.005 else [])
-                rep_values = list(pie_vals) + ([cash_val] if cash_val > 0.005 else [])
+                # Les parts réservées par un stop (conditionnels de
+                # vente actifs, affichés en cartes ci-dessus) sont
+                # sorties du portefeuille, mais ce sont toujours les
+                # parts de l'élève : on les ajoute à la tranche de
+                # leur titre, aux mêmes prix que les cartes, pour que
+                # le total central du camembert égale la valeur du
+                # portefeuille (comptant + positions + réservations).
+                cam_labels, cam_vals = list(pie_labels), list(pie_vals)
+                if not cond_ventes.empty:
+                    idx_cam = {str(lab).strip().upper(): i for i, lab in enumerate(cam_labels)}
+                    for _, rc in cond_ventes.iterrows():
+                        tk_c = str(rc['ticker']).strip().upper()
+                        parts_c = int(rc['parts'] or 0)
+                        if parts_c <= 0:
+                            continue
+                        _info_c = prix_dict_res.get(tk_c)
+                        pa_c = _info_c["cad"] if _info_c else None
+                        pa_c = pa_c if pa_c is not None else float(rc['avg_reserve'] or 0.0)
+                        if tk_c in idx_cam:
+                            cam_vals[idx_cam[tk_c]] += parts_c * pa_c
+                        else:
+                            idx_cam[tk_c] = len(cam_labels)
+                            cam_labels.append(tk_c)
+                            cam_vals.append(parts_c * pa_c)
+
+                rep_labels = cam_labels + (["Liquidités"] if cash_val > 0.005 else [])
+                rep_values = cam_vals + ([cash_val] if cash_val > 0.005 else [])
                 total_pf = sum(rep_values)
 
                 if total_pf > 0:
