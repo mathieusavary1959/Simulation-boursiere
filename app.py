@@ -7664,6 +7664,7 @@ else:
                 # le total central du camembert égale la valeur du
                 # portefeuille (comptant + positions + réservations).
                 cam_labels, cam_vals = list(pie_labels), list(pie_vals)
+                val_cond_ventes_cam = 0.0
                 if not cond_ventes.empty:
                     idx_cam = {str(lab).strip().upper(): i for i, lab in enumerate(cam_labels)}
                     for _, rc in cond_ventes.iterrows():
@@ -7674,6 +7675,7 @@ else:
                         _info_c = prix_dict_res.get(tk_c)
                         pa_c = _info_c["cad"] if _info_c else None
                         pa_c = pa_c if pa_c is not None else float(rc['avg_reserve'] or 0.0)
+                        val_cond_ventes_cam += parts_c * pa_c
                         if tk_c in idx_cam:
                             cam_vals[idx_cam[tk_c]] += parts_c * pa_c
                         else:
@@ -7683,6 +7685,24 @@ else:
 
                 rep_labels = cam_labels + (["Liquidités"] if cash_val > 0.005 else [])
                 rep_values = cam_vals + ([cash_val] if cash_val > 0.005 else [])
+
+                # Tranche « En attente » (affichage seulement) : le
+                # total du haut de page compte déjà toutes les
+                # réservations (valeur_reservee_live : argent réservé
+                # par les ordres en attente et les conditionnels
+                # d'achat, actions réservées par les ventes en
+                # attente et les conditionnels de vente). Dans le
+                # camembert, seules les parts des conditionnels de
+                # vente sont déjà représentées (ajoutées ci-dessus à
+                # la tranche de leur titre) : on ajoute donc le reste
+                # des réservations en une tranche distincte, sans
+                # double compte, pour que le total central du
+                # camembert égale le total du haut de page.
+                en_attente_val = round(valeur_reservee_live - val_cond_ventes_cam, 2)
+                if en_attente_val > 0.005:
+                    rep_labels = rep_labels + ["En attente"]
+                    rep_values = rep_values + [en_attente_val]
+
                 total_pf = sum(rep_values)
 
                 if total_pf > 0:
@@ -7690,7 +7710,7 @@ else:
                     rep_labels, rep_values = [p[0] for p in paires], [p[1] for p in paires]
 
                     palette = ["#E50914", "#10B981", "#3B82F6", "#F59E0B", "#8B5CF6", "#EC4899", "#06B6D4", "#84CC16", "#F97316", "#6366F1", "#14B8A6", "#EAB308"]
-                    couleurs = [("#6B7280" if lab == "Liquidités" else palette[i % len(palette)]) for i, lab in enumerate(rep_labels)]
+                    couleurs = [("#6B7280" if lab == "Liquidités" else "#F59E0B" if lab == "En attente" else palette[i % len(palette)]) for i, lab in enumerate(rep_labels)]
 
                     fig_pie = go.Figure(data=[go.Pie(
                         labels=rep_labels,
