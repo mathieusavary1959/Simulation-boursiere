@@ -611,7 +611,8 @@ def afficher_page_krach():
         st.markdown("## Krash boursier\nLa Bourse est fermée pour la journée. Tout recommence mardi 17 novembre à 0 h 00 : chaque compte repart à 10 000 $.")
 
 # --- FENETRE OBLIGATOIRE DES REGLES DU JEU (1 seule fois par version) ---
-VERSION_REGLES = 5
+# Version 6 (15 déc. 2026) : seuil du coupe-circuit relevé de 30 % à 50 %.
+VERSION_REGLES = 6
 
 @st.dialog("Étape 2 : les règles du jeu", width="large")
 def afficher_popup_regles(username):
@@ -642,7 +643,7 @@ def afficher_popup_regles(username):
         "Maximum 5 achats par jour. Le marché sera encore là demain.",
         "Un titre acheté se garde au moins 30 minutes, 1 h pour un fonds (ETF).",
         "Un seul fonds (ETF) à la fois dans ton portefeuille.",
-        "Si un titre bouge de plus de 30 % dans une journée, ses achats s'arrêtent jusqu'au lendemain.",
+        "Si un titre bouge de plus de 50 % dans une journée, ses achats s'arrêtent jusqu'au lendemain.",
         "Vrais frais : 10 $, conversion sur les titres américains, 0,5 % de gestion le 1er du mois.",
         "Ce qui est inscrit est final. Un bogue n'est pas un gain.",
     ]
@@ -699,7 +700,7 @@ def afficher_popup_regles(username):
          "Enchaîner les ordres sans réfléchir, ce n'est pas investir, et aucun robot ne peut le faire à ta place."),
         ("Les frais : 10 $ par achat et par vente, 1,5 % de conversion sur les titres américains, 0,5 % de frais de gestion le 1er de chaque mois.",
          "Investir coûte quelque chose. Ton argent doit travailler plus fort que les frais."),
-        ("Coupe-circuit : si un titre monte ou descend de plus de 30 % dans une journée, ses achats sont suspendus jusqu'au prochain jour de bourse.",
+        ("Coupe-circuit : si un titre monte ou descend de plus de 50 % dans une journée, ses achats sont suspendus jusqu'au prochain jour de bourse.",
          "Tu peux toujours vendre. Les vrais marchés font exactement ça pour calmer le jeu."),
         ("Ta position sur un titre ne peut pas dépasser 5 % de ce qui s'échange chaque jour sur ce titre.",
          "Et seulement 3 bourses : Toronto, New York et Nasdaq."),
@@ -873,8 +874,9 @@ def verifier_popup_correction(username):
 # - Frais de gestion : 0,5 % de la valeur totale du compte, prélevés le 1er
 #   de chaque mois à compter du 1er novembre 2026.
 # - Plafond : maximum 25 % de la valeur du compte sur un seul titre à l'achat.
-# - Coupe-circuit : achats suspendus si le titre bouge de plus de 30 % dans
+# - Coupe-circuit : achats suspendus si le titre bouge de plus de 50 % dans
 #   la journée (contre la clôture de la veille) ; les ventes restent permises.
+#   Seuil relevé de 30 % à 50 % par décision de Mathieu le 15 déc. 2026.
 # Le compte de l'enseignant et ceux du groupe Enseignants sont exemptés.
 FRAIS_TRANSACTION = 10.00
 FRAIS_CONVERSION_PCT = 0.015
@@ -888,7 +890,7 @@ PLAFOND_TITRE_PCT = 25.0
 # Vérifié à la création de l'achat ou de l'ordre seulement, jamais à
 # l'exécution : une position qui rapetisse ensuite n'est pas punie.
 PLANCHER_TITRE_PCT = 2.0
-COUPE_CIRCUIT_PCT = 30.0
+COUPE_CIRCUIT_PCT = 50.0
 
 
 def compte_exempte_frais(username):
@@ -1147,7 +1149,7 @@ def autre_etf_detenu(username, ticker_symbol):
 
 
 def coupe_circuit_actif(ticker_symbol):
-    """(bloqué, variation %) : vrai si le titre a bougé de plus de 30 %
+    """(bloqué, variation %) : vrai si le titre a bougé de plus de 50 %
     aujourd'hui contre la clôture de la veille. (False, None) si la
     variation ne peut pas être mesurée ; ce cas est alors journalisé
     dans erreurs_mecanismes, pour que l'audit de nuit le voie au lieu
@@ -1545,7 +1547,7 @@ def appliquer_dividendes(username):
 # officiel de cette séance (barre quotidienne Yahoo, qui ne change plus
 # une fois la séance commencée) : le montant se convertit en actions à
 # ce prix, les frais du mode vraie bourse s'appliquent, le reste est
-# remboursé. Si le titre a bougé de plus de 30 % à l'ouverture contre
+# remboursé. Si le titre a bougé de plus de 50 % à l'ouverture contre
 # la clôture de la veille (coupe-circuit), si la limite de volume ou le
 # plafond de 25 % bloque, ou si le prix d'ouverture dépasse le montant,
 # l'ordre est annulé et le montant est remboursé au complet.
@@ -7110,7 +7112,7 @@ else:
                             if msg_limite:
                                 afficher_refus(msg_limite)
                             elif bloque_cc:
-                                afficher_refus(f"Coupe-circuit : {selected_ticker.upper()} a bougé de {var_cc:+.1f} % aujourd'hui. Quand un titre bouge de plus de 30 % dans une journée, les achats sont suspendus jusqu'au prochain jour de bourse, comme sur les vrais marchés. Tu peux toujours vendre.")
+                                afficher_refus(f"Coupe-circuit : {selected_ticker.upper()} a bougé de {var_cc:+.1f} % aujourd'hui. Quand un titre bouge de plus de 50 % dans une journée, les achats sont suspendus jusqu'au prochain jour de bourse, comme sur les vrais marchés. Tu peux toujours vendre.")
                             elif part_apres > PLAFOND_TITRE_PCT:
                                 afficher_refus(f"Maximum 25 % sur un seul titre : après cet achat, {selected_ticker.upper()} représenterait {part_apres:.1f} % de ton compte. Réduis la quantité ou choisis un autre titre.")
                             elif plancher_min is not None and cost_real < plancher_min:
