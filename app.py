@@ -7616,7 +7616,7 @@ else:
                                       f"<div class='pos-gain' style='color:{pnl_color_r};'>${pnl_r:+,.2f} ({pnl_pct_r:+.2f} %)</div>"
                                       f"<div style='margin-top:8px;'><span style='display:inline-block;background:rgba(245,158,11,0.14);border:1px solid rgba(245,158,11,0.55);color:#FBBF24;border-radius:999px;padding:3px 10px;font-size:0.8rem;font-weight:700;'>Réservé, stop à ${seuil_r:,.2f}</span></div></div>")
 
-            if not p_all.empty:
+            if not p_all.empty or not cond_ventes.empty:
                 html_rows = ""
 
                 tks_all = p_all['ticker'].unique().tolist()
@@ -7744,7 +7744,6 @@ else:
                         st.plotly_chart(fig_pie, use_container_width=True)
 
                 st.markdown("<hr>", unsafe_allow_html=True)
-                st.markdown("### Vendre rapidement mes positions")
 
                 exempte_vente_rapide = compte_exempte_frais(user)
                 cartes_vente = []
@@ -7757,6 +7756,11 @@ else:
                     pa2_live = _info_v["cad"] if _info_v else None
                     pa2 = pa2_live if pa2_live is not None else pm2
                     cartes_vente.append((tk2, sh2, pm2, pa2))
+
+                if cartes_vente:
+                    st.markdown("### Vendre rapidement mes positions")
+                else:
+                    st.caption("Vente rapide : aucune action libre. Tes actions sont réservées par un ordre conditionnel (stop) : annule cet ordre pour pouvoir les vendre.")
 
                 grille_vente = st.columns(3)
                 for i, (tk, sh, pm, pa) in enumerate(cartes_vente):
