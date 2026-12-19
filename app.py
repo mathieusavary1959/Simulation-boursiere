@@ -1150,10 +1150,16 @@ def autre_etf_detenu(username, ticker_symbol):
 
 def coupe_circuit_actif(ticker_symbol):
     """(bloqué, variation %) : vrai si le titre a bougé de plus de 50 %
-    aujourd'hui contre la clôture de la veille. (False, None) si la
-    variation ne peut pas être mesurée ; ce cas est alors journalisé
-    dans erreurs_mecanismes, pour que l'audit de nuit le voie au lieu
-    qu'il soit avalé en silence.
+    aujourd'hui contre la clôture de la veille. (True, None) si la
+    variation ne peut pas être mesurée parce qu'aucune clôture de
+    référence n'est disponible : l'achat est alors refusé (fail
+    closed, décision de Mathieu du 19 déc. 2026). Avant ce
+    correctif, ce cas laissait passer l'achat (fail open) ;
+    l'audit de nuit du 18 déc. 2026 a relevé 4 échecs de ce type
+    (NCPLW x3, RFAIR x1 : un warrant et un droit à quelques cents,
+    sans clôture de la veille ni chez Yahoo ni au relais). Le cas
+    reste journalisé dans erreurs_mecanismes, pour que l'audit de
+    nuit le voie.
 
     Référence : _cloture_officielle_figee (barres quotidiennes,
     dernière séance complétée), et non le previousClose de fast_info
@@ -1164,25 +1170,35 @@ def coupe_circuit_actif(ticker_symbol):
     achat de 4 500 parts est passé. Même défaut vu sur EVRL
     (previousClose 0,9566 contre clôture réelle 0,4592). Les barres
     quotidiennes, elles, donnaient la bonne clôture dans les deux
-    cas."""
+    cas. Si les barres sont muettes, repli sur le prev_cad du
+    relais (deuxième source, comme la réplique de l'exécuteur de
+    conditionnels) avant de conclure qu'il n'y a pas de référence."""
     try:
         cv = _cloture_officielle_figee(ticker_symbol)
+        if not cv or float(cv) <= 0:
+            cv = None
+            try:
+                entree_r = _entree_depuis_relais(ticker_symbol)
+                if entree_r and entree_r.get("prev_cad"):
+                    cv = float(entree_r["prev_cad"])
+            except Exception:
+                cv = None
         pa = obtenir_prix_actuel(ticker_symbol)
         if not cv or not pa or float(cv) <= 0:
             _journaliser_erreur_mecanisme(
                 "coupe_circuit",
                 f"{ticker_symbol} : variation non mesurée "
                 f"(clôture de référence={cv}, prix actuel={pa}) ; "
-                f"achat non bloqué, à vérifier.")
-            return False, None
+                f"achat bloqué (fail closed du 19 déc. 2026).")
+            return True, None
         var = (float(pa) - float(cv)) / float(cv) * 100.0
         return abs(var) > COUPE_CIRCUIT_PCT, var
     except Exception as e:
         _journaliser_erreur_mecanisme(
             "coupe_circuit",
             f"{ticker_symbol} : exception pendant la mesure ({e}) ; "
-            f"achat non bloqué, à vérifier.")
-        return False, None
+            f"achat bloqué (fail closed du 19 déc. 2026).")
+        return True, None
 
 
 def appliquer_frais_gestion(username):
@@ -2026,10 +2042,17 @@ def _executer_ordres_en_attente_sous_verrou(username):
         # Coupe-circuit mesuré à l'ouverture : variation du prix
         # d'ouverture contre la clôture de la séance précédente.
         clot_prec = cloture_avant_date(ticker_o, date_exec)
-        var_ouv = None
-        if clot_prec and float(clot_prec) > 0:
-            var_ouv = (prix_ouv - float(clot_prec)) / float(clot_prec) * 100.0
-        if var_ouv is not None and abs(var_ouv) > COUPE_CIRCUIT_PCT:
+        if not clot_prec or float(clot_prec) <= 0:
+            # Fail closed (19 déc. 2026, comme coupe_circuit_actif) :
+            # sans clôture de référence, le mouvement du titre ne
+            # peut pas être vérifié, l'achat est refusé et remboursé.
+            with conn.session as session:
+                _regler_ordre_annule(session, ordre, "annule_circuit",
+                                     "Coupe-circuit : aucune clôture de référence disponible pour ce titre, impossible de vérifier son mouvement. Montant remboursé.")
+                session.commit()
+            continue
+        var_ouv = (prix_ouv - float(clot_prec)) / float(clot_prec) * 100.0
+        if abs(var_ouv) > COUPE_CIRCUIT_PCT:
             with conn.session as session:
                 _regler_ordre_annule(session, ordre, "annule_circuit",
                                      f"Coupe-circuit : le titre a ouvert à {var_ouv:+.1f} % contre la clôture de la veille. Montant remboursé.")
@@ -2422,9 +2445,14 @@ def _regler_conditionnel_achat(username, ordre, prix_marche, maintenant, exempte
         return
     bloque_cc, var_cc = (False, None) if exempte else coupe_circuit_actif(ticker_o)
     if bloque_cc:
+        if var_cc is None:
+            note_cc = ("Coupe-circuit : aucune clôture de référence disponible pour ce titre, "
+                       "impossible de vérifier son mouvement. Achat annulé. Montant remboursé au complet.")
+        else:
+            note_cc = (f"Coupe-circuit : le titre avait bougé de {var_cc:+.1f} % aujourd'hui, "
+                       f"ses achats sont suspendus jusqu'au prochain jour de bourse. Montant remboursé au complet.")
         with conn.session as session:
-            _regler_conditionnel_achat_annule(session, ordre, "annule_circuit",
-                f"Coupe-circuit : le titre avait bougé de {var_cc:+.1f} % aujourd'hui, ses achats sont suspendus jusqu'au prochain jour de bourse. Montant remboursé au complet.")
+            _regler_conditionnel_achat_annule(session, ordre, "annule_circuit", note_cc)
             session.commit()
         return
     shares, cout, frais_fixe_o, frais_conv_o = _actions_abordables(montant, prix_marche, devise_o, exempte)
@@ -7111,6 +7139,8 @@ else:
                             autre_etf = None if exempte else autre_etf_detenu(user, selected_ticker)
                             if msg_limite:
                                 afficher_refus(msg_limite)
+                            elif bloque_cc and var_cc is None:
+                                afficher_refus(f"Coupe-circuit : aucune clôture de référence n'est disponible pour {selected_ticker.upper()}, impossible de vérifier son mouvement d'aujourd'hui. Les achats de ce titre sont suspendus pour le moment. Tu peux toujours vendre.")
                             elif bloque_cc:
                                 afficher_refus(f"Coupe-circuit : {selected_ticker.upper()} a bougé de {var_cc:+.1f} % aujourd'hui. Quand un titre bouge de plus de 50 % dans une journée, les achats sont suspendus jusqu'au prochain jour de bourse, comme sur les vrais marchés. Tu peux toujours vendre.")
                             elif part_apres > PLAFOND_TITRE_PCT:
