@@ -1579,16 +1579,71 @@ def ordres_ouverture_actif(username):
     return ORDRES_OUVERTURE_ACTIFS
 
 
-def _prochaine_seance_execution(moment):
+# --- CALENDRIER DES FÉRIÉS, FÊTES 2026-2027 (21 déc. 2026) ---
+# Décision de Mathieu (21 déc. 2026) : pendant les Fêtes, la
+# simulation suit les vrais marchés. Avant ce correctif, les
+# fonctions de séance ne connaissaient que « lun-ven, 9 h 30 à
+# 16 h » : le 25 déc. et le 1er janv., la simulation ouvrait sur
+# les prix figés de la veille, et le 24, elle restait ouverte
+# jusqu'à 16 h alors que les marchés ferment à 13 h. Dates en
+# ISO (AAAA-MM-JJ), heure de Toronto.
+JOURS_FERIES_COMPLETS = {"2026-12-25", "2027-01-01"}  # NYSE et TSX fermés
+FERMETURES_HATIVES = {"2026-12-24": 13 * 60}  # fermeture 13 h (minutes)
+JOURS_TORONTO_FERME = {"2026-12-28"}  # Boxing Day reporté : TSX fermé, NYSE ouvert
+
+
+def _jour_de_seance(d):
+    """Vrai si d (un date) est un jour de séance : jour de semaine
+    qui n'est pas un férié complet. Fonction pure, testable."""
+    return d.weekday() < 5 and d.isoformat() not in JOURS_FERIES_COMPLETS
+
+
+def _fermeture_minutes(d):
+    """Heure de fermeture de la séance du jour d, en minutes depuis
+    minuit : 13 h le 24 déc. 2026, 16 h les autres jours."""
+    return FERMETURES_HATIVES.get(d.isoformat(), 16 * 60)
+
+
+def _toronto_ferme(d):
+    """Vrai si le TSX est fermé le jour d pendant que le NYSE est
+    ouvert (28 déc. 2026)."""
+    return d.isoformat() in JOURS_TORONTO_FERME
+
+
+def _titre_toronto(ticker_symbol):
+    """Vrai si le titre est coté à Toronto (suffixe .TO)."""
+    return str(ticker_symbol).upper().endswith(".TO")
+
+
+def _blocage_toronto(ticker_symbol, moment):
+    """Message de refus si le titre est un titre de Toronto, un
+    jour où le TSX est fermé, pendant la séance américaine : la
+    transaction immédiate se ferait au prix figé du 24 déc., c'est
+    exactement la faille à fermer. Hors séance, l'ordre en attente
+    reste permis : il visera la prochaine vraie séance de Toronto.
+    Retourne None quand il n'y a pas de blocage."""
+    if (_titre_toronto(ticker_symbol) and _toronto_ferme(moment.date())
+            and _en_seance(moment)):
+        return ("La Bourse de Toronto est fermée aujourd'hui (Boxing Day) : "
+                "les achats et les ventes de titres de Toronto (.TO) sont "
+                "fermés pour la journée. Les titres américains restent "
+                "ouverts. Toronto rouvre demain à 9 h 30.")
+    return None
+
+
+def _prochaine_seance_execution(moment, toronto=False):
     """Date (ISO) de la séance où un ordre placé à ce moment s'exécute :
-    aujourd'hui si c'est un jour de semaine avant 9 h 30, sinon le
-    prochain jour de semaine. Fonction pure, testable."""
+    aujourd'hui si c'est un jour de séance avant 9 h 30, sinon la
+    prochaine séance. Les fériés complets sont sautés ; pour un titre
+    de Toronto (toronto=True), les jours où le TSX est fermé aussi.
+    Fonction pure, testable."""
     d = moment.date()
     minutes = moment.hour * 60 + moment.minute
-    if moment.weekday() < 5 and minutes < 9 * 60 + 30:
+    if (_jour_de_seance(d) and minutes < 9 * 60 + 30
+            and not (toronto and _toronto_ferme(d))):
         return d.isoformat()
     d = d + timedelta(days=1)
-    while d.weekday() >= 5:
+    while not _jour_de_seance(d) or (toronto and _toronto_ferme(d)):
         d = d + timedelta(days=1)
     return d.isoformat()
 
@@ -1708,7 +1763,7 @@ def creer_ordre_en_attente(username, ticker_symbol, montant_cad, devise, session
     moment = datetime.now(ZoneInfo("America/Toronto"))
     now_str = moment.strftime("%Y-%m-%d %H:%M:%S")
     if session_exec is None:
-        session_exec = _prochaine_seance_execution(moment)
+        session_exec = _prochaine_seance_execution(moment, toronto=_titre_toronto(ticker_symbol))
     montant_r = round(float(montant_cad), 2)
     with conn.session as session:
         _verrou_transaction(session, username)
@@ -1846,7 +1901,7 @@ def creer_ordre_vente_en_attente(username, ticker_symbol, parts, devise, session
     moment = datetime.now(ZoneInfo("America/Toronto"))
     now_str = moment.strftime("%Y-%m-%d %H:%M:%S")
     if session_exec is None:
-        session_exec = _prochaine_seance_execution(moment)
+        session_exec = _prochaine_seance_execution(moment, toronto=_titre_toronto(ticker_symbol))
     tk = str(ticker_symbol).upper()
     with conn.session as session:
         _verrou_transaction(session, username)
@@ -2152,13 +2207,16 @@ LIMITE_ORDRES_CONDITIONNELS = 4
 
 
 def _en_seance(moment):
-    """Vrai si le moment tombe dans la séance régulière (lun-ven,
-    9 h 30 à 16 h). Fonction pure, testable : _marche_ouvert est son
-    équivalent sur le moment présent."""
-    if moment.weekday() >= 5:
+    """Vrai si le moment tombe dans la séance régulière (jour de
+    séance, 9 h 30 à la fermeture du jour : 13 h le 24 déc. 2026,
+    16 h sinon ; fermé les fériés complets). Fonction pure,
+    testable : _marche_ouvert est son équivalent sur le moment
+    présent."""
+    d = moment.date()
+    if not _jour_de_seance(d):
         return False
     minutes = moment.hour * 60 + moment.minute
-    return 9 * 60 + 30 <= minutes < 16 * 60
+    return 9 * 60 + 30 <= minutes < _fermeture_minutes(d)
 
 
 def seuil_depuis_pct(prix_ref, pct):
@@ -4681,25 +4739,22 @@ def obtenir_donnees_favoris(tickers_tuple):
 # 4,2177 $ à 23 h 36, alors que la clôture officielle était 3,00 $).
 
 def _marche_ouvert():
-    """Vrai pendant la séance régulière (lun-ven, 9 h 30 à 16 h,
-    heure de Toronto)."""
-    maintenant = datetime.now(ZoneInfo("America/Toronto"))
-    if maintenant.weekday() >= 5:
-        return False
-    minutes = maintenant.hour * 60 + maintenant.minute
-    return 9 * 60 + 30 <= minutes < 16 * 60
+    """Vrai pendant la séance régulière (heure de Toronto).
+    Délègue à _en_seance pour que les deux ne divergent jamais :
+    fermeture hâtive du 24 déc. et fériés complets compris."""
+    return _en_seance(datetime.now(ZoneInfo("America/Toronto")))
 
 
 def _prochaine_ouverture(moment):
-    """Prochaine ouverture de séance (lun-ven, 9 h 30, heure de
-    Toronto) strictement après le moment donné. Fonction pure,
-    testable. Les jours fériés ne sont pas déduits, comme partout
-    ailleurs dans l'application."""
+    """Prochaine ouverture de séance (9 h 30, heure de Toronto)
+    strictement après le moment donné. Fonction pure, testable.
+    Les fins de semaine et les fériés complets sont sautés
+    (calendrier des Fêtes 2026-2027)."""
     candidat = moment.replace(hour=9, minute=30, second=0, microsecond=0)
-    if moment.weekday() < 5 and moment < candidat:
+    if _jour_de_seance(moment.date()) and moment < candidat:
         return candidat
     candidat += timedelta(days=1)
-    while candidat.weekday() >= 5:
+    while not _jour_de_seance(candidat.date()):
         candidat += timedelta(days=1)
     return candidat
 
@@ -4858,7 +4913,7 @@ def _cloture_officielle_figee(ticker_symbol):
             if pd.isna(c) or c <= 0:
                 continue
             d = idx.date()
-            if d < aujourdhui or (d == aujourdhui and minutes >= 16 * 60):
+            if d < aujourdhui or (d == aujourdhui and minutes >= _fermeture_minutes(aujourdhui)):
                 cloture = c
         if cloture is None:
             return None
@@ -4881,15 +4936,17 @@ def _cloture_officielle_figee(ticker_symbol):
 
 def _session_reference():
     """Date de la dernière séance complétée : celle dont la clôture
-    sert de prix gelé. Après la fermeture d'un jour de semaine, la
-    séance du jour ; sinon, le dernier jour de semaine écoulé."""
+    sert de prix gelé. Après la fermeture d'un jour de séance (13 h
+    le 24 déc. 2026, 16 h sinon), la séance du jour ; sinon, la
+    dernière séance écoulée, fins de semaine et fériés complets
+    sautés."""
     maintenant = datetime.now(ZoneInfo("America/Toronto"))
     minutes = maintenant.hour * 60 + maintenant.minute
-    if maintenant.weekday() < 5 and minutes >= 16 * 60:
-        candidat = maintenant.date()
-    else:
-        candidat = maintenant.date() - timedelta(days=1)
-    while candidat.weekday() >= 5:
+    candidat = maintenant.date()
+    if _jour_de_seance(candidat) and minutes >= _fermeture_minutes(candidat):
+        return candidat
+    candidat -= timedelta(days=1)
+    while not _jour_de_seance(candidat):
         candidat -= timedelta(days=1)
     return candidat
 
@@ -6639,6 +6696,13 @@ else:
                 "</div>", unsafe_allow_html=True)
         _bloc_marche_dort()
 
+    # --- BANDEAU TORONTO FERMÉ (28 déc. 2026) : le TSX est fermé
+    # (Boxing Day reporté) pendant que le NYSE ouvre. Les titres
+    # .TO sont bloqués à la transaction (_blocage_toronto) ; ce
+    # bandeau l'explique d'avance, en une phrase. ---
+    if _toronto_ferme(datetime.now(ZoneInfo("America/Toronto")).date()) and tab_choisi == "Marché & Analyse":
+        st.info("Aujourd'hui, la Bourse de Toronto est fermée (Boxing Day). Les titres de Toronto (.TO) ne peuvent pas être achetés ni vendus aujourd'hui ; les titres américains restent ouverts comme d'habitude. Toronto rouvre demain à 9 h 30.")
+
     if tab_choisi == "Marché & Analyse":
         afficher_bande_cotation(_marche_ouvert() or _demo_jour)
 
@@ -7112,6 +7176,8 @@ else:
                             afficher_refus(f"Marché fermé : le prix de clôture de {selected_ticker.upper()} n'a pas pu être figé pour cette séance. La transaction est refusée plutôt que faite à un prix qui bouge. Réessaie plus tard ou attends l'ouverture (9 h 30).")
                         elif titre_suspendu(selected_ticker):
                             afficher_refus(f"{selected_ticker.upper()} est suspendu pour le moment : ses prix ne concordent pas entre les sources de données. Aucun achat ni vente tant que la suspension n'est pas levée.")
+                        elif (msg_toronto := _blocage_toronto(selected_ticker, datetime.now(ZoneInfo("America/Toronto")))):
+                            afficher_refus(msg_toronto)
                         elif compte_en_verification(user):
                             afficher_refus("Ton compte est en vérification : une erreur de prix a faussé ton solde. Les transactions sont bloquées jusqu'à ce que ton enseignant ait corrigé ton compte.")
                         elif prix_incoherent(selected_ticker, obtenir_prix_actuel(selected_ticker))[0]:
@@ -7167,7 +7233,7 @@ else:
                                     afficher_refus("Fonds insuffisants.")
                                 elif len(ordres_en_attente_pour(user)) >= LIMITE_ORDRES_EN_ATTENTE:
                                     afficher_refus(f"Tu as déjà {LIMITE_ORDRES_EN_ATTENTE} ordres en attente. Attends leur exécution à l'ouverture, ou annules-en un.")
-                                elif achat_hors_heures_deja_fait(user, selected_ticker, _prochaine_seance_execution(datetime.now(ZoneInfo("America/Toronto")))):
+                                elif achat_hors_heures_deja_fait(user, selected_ticker, _prochaine_seance_execution(datetime.now(ZoneInfo("America/Toronto")), toronto=_titre_toronto(selected_ticker))):
                                     afficher_refus(f"Marché fermé : hors des heures de marché, c'est un achat par entreprise par jour. Tu as déjà un achat de {selected_ticker.upper()} aujourd'hui ou en attente. Choisis une autre entreprise, ou reviens demain.")
                                 else:
                                     session_exec = creer_ordre_en_attente(user, selected_ticker, total_debit, devise_titre)
@@ -7229,6 +7295,8 @@ else:
                             afficher_refus(f"Marché fermé : le prix de clôture de {selected_ticker.upper()} n'a pas pu être figé pour cette séance. La transaction est refusée plutôt que faite à un prix qui bouge. Réessaie plus tard ou attends l'ouverture (9 h 30).")
                         elif titre_suspendu(selected_ticker):
                             afficher_refus(f"{selected_ticker.upper()} est suspendu pour le moment : ses prix ne concordent pas entre les sources de données. Aucun achat ni vente tant que la suspension n'est pas levée.")
+                        elif (msg_toronto := _blocage_toronto(selected_ticker, datetime.now(ZoneInfo("America/Toronto")))):
+                            afficher_refus(msg_toronto)
                         elif compte_en_verification(user):
                             afficher_refus("Ton compte est en vérification : une erreur de prix a faussé ton solde. Les transactions sont bloquées jusqu'à ce que ton enseignant ait corrigé ton compte.")
                         elif prix_incoherent(selected_ticker, obtenir_prix_actuel(selected_ticker))[0]:
@@ -7836,6 +7904,8 @@ else:
                                     afficher_refus(f"Marché fermé : le prix de clôture de {tk} n'a pas pu être figé pour cette séance. Vente refusée plutôt que faite à un prix qui bouge. Réessaie plus tard ou attends l'ouverture (9 h 30).")
                                 elif titre_suspendu(tk):
                                     afficher_refus(f"{tk} est suspendu pour le moment : ses prix ne concordent pas entre les sources de données. Aucun achat ni vente tant que la suspension n'est pas levée.")
+                                elif (msg_toronto_c := _blocage_toronto(tk, datetime.now(ZoneInfo("America/Toronto")))):
+                                    afficher_refus(msg_toronto_c)
                                 elif compte_en_verification(user):
                                     afficher_refus("Ton compte est en vérification : une erreur de prix a faussé ton solde. Les transactions sont bloquées jusqu'à ce que ton enseignant ait corrigé ton compte.")
                                 elif prix_incoherent(tk, obtenir_prix_actuel(tk))[0]:
